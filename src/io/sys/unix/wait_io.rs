@@ -4,6 +4,8 @@
 //!
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+#[cfg(feature = "io_timeout")]
+use std::time::Duration;
 
 #[cfg(feature = "io_cancel")]
 use crate::coroutine_impl::co_cancel_data;
@@ -17,11 +19,25 @@ const WAKE_FLAG: usize = 0x8000_0000;
 
 pub struct RawIoBlock<'a> {
     io_data: &'a io_impl::IoData,
+    #[cfg(feature = "io_timeout")]
+    timeout: Option<Duration>,
 }
 
 impl<'a> RawIoBlock<'a> {
     fn new(io_data: &'a io_impl::IoData) -> Self {
-        RawIoBlock { io_data }
+        RawIoBlock {
+            io_data,
+            #[cfg(feature = "io_timeout")]
+            timeout: None,
+        }
+    }
+
+    #[cfg(feature = "io_timeout")]
+    fn new_timeout(io_data: &'a io_impl::IoData, dur: Duration) -> Self {
+        RawIoBlock {
+            io_data,
+            timeout: Some(dur),
+        }
     }
 }
 
@@ -30,11 +46,10 @@ impl EventSource for RawIoBlock<'_> {
         #[cfg(feature = "io_cancel")]
         let cancel = co_cancel_data(&co);
         let io_data = self.io_data;
-        // this wait has no timeout
         let (event_data, wait) = io_data.publish_co(
             co,
             #[cfg(feature = "io_timeout")]
-            None,
+            self.timeout,
         );
         // there is event, re-run the coroutine
         if event_data.io_flag.load(Ordering::Acquire) != 0 {
@@ -83,6 +98,9 @@ pub trait WaitIo {
     fn reset_io(&self) -> usize;
     /// block on read/write event, return events flags
     fn wait_io(&self) -> usize;
+    /// block on read/write event with timeout, return events flags (0 on timeout)
+    #[cfg(feature = "io_timeout")]
+    fn wait_io_timeout(&self, timeout: Duration) -> usize;
     /// wake up the coroutine that is waiting for io
     fn waker(&self) -> WaitIoWaker;
 }
@@ -110,6 +128,22 @@ impl<T: io_impl::AsIoData> WaitIo for T {
             flags | WAKE_FLAG
         } else {
             flags
+        }
+    }
+
+    #[cfg(feature = "io_timeout")]
+    fn wait_io_timeout(&self, timeout: Duration) -> usize {
+        let io_data = self.as_io_data();
+        // when io flag is set we do nothing
+        if io_data.io_flag.load(Ordering::Relaxed) != 0 {
+            return io_data.reset();
+        }
+        let blocker = RawIoBlock::new_timeout(io_data, timeout);
+        yield_with_io(&blocker, true);
+        let flags = io_data.reset();
+        match get_co_para() {
+            Some(err) if err.kind() != std::io::ErrorKind::TimedOut => flags | WAKE_FLAG,
+            _ => flags,
         }
     }
 
